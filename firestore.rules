@@ -1,0 +1,77 @@
+rules_version = '2';
+
+// PODA security rules. Deploy with:  firebase deploy --only firestore:rules
+//
+// Who can do what:
+//   - Anyone (no sign-in): look up one product by its code, add to its scan
+//     counters, and add a scan log entry.
+//   - Admins (a document in admin/{their email}): everything on products,
+//     read scan logs.
+//   - Nobody from the app: edit the admin list. Manage it in the Firebase console.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && exists(/databases/$(database)/documents/admin/$(request.auth.token.email));
+    }
+
+    function validDrug(d) {
+      return d.name is string && d.name.size() > 0 && d.name.size() <= 200
+        && d.manufacturer is string && d.manufacturer.size() <= 200
+        && d.batch is string && d.batch.size() <= 100
+        && d.expiry is string && d.expiry.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    // A public check may only: add 1 to scanCount, set lastScanAt to now, and
+    // add at most one device ID (up to 50 stored). Nothing else can change.
+    function isScanUpdate() {
+      let before = resource.data;
+      let after = request.resource.data;
+      let devicesBefore = before.get('devices', []);
+      let devicesAfter = after.get('devices', []);
+      return after.diff(before).affectedKeys().hasOnly(['scanCount', 'lastScanAt', 'devices'])
+        && after.scanCount == before.get('scanCount', 0) + 1
+        && after.lastScanAt == request.time
+        && devicesAfter.hasAll(devicesBefore)
+        && devicesAfter.size() <= devicesBefore.size() + 1
+        && devicesAfter.size() <= 50;
+    }
+
+    match /admin/{email} {
+      allow get: if isSignedIn()
+        && (request.auth.token.email == email || request.auth.token.email.lower() == email);
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    match /drugs/{drugId} {
+      // Looking up a single code is public; listing the catalogue is not.
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && validDrug(request.resource.data)
+        && request.resource.data.get('scanCount', 0) == 0
+        && request.resource.data.get('devices', []).size() == 0;
+      allow update: if isAdmin() || isScanUpdate();
+      allow delete: if isAdmin();
+    }
+
+    match /scans/{scanId} {
+      allow create: if request.resource.data.keys().hasOnly(['drugId', 'deviceId', 'result', 'method', 'at'])
+        && request.resource.data.drugId is string && request.resource.data.drugId.size() <= 128
+        && request.resource.data.deviceId is string && request.resource.data.deviceId.size() <= 64
+        && request.resource.data.result in ['genuine', 'notFound', 'expired', 'recalled', 'suspicious']
+        && request.resource.data.method in ['nfc', 'qr', 'manual']
+        && request.resource.data.at == request.time;
+      allow read: if isAdmin();
+      allow update, delete: if false;
+    }
+  }
+}
